@@ -5,11 +5,17 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
+import android.util.Base64InputStream
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.Reader
 import java.security.MessageDigest
 
 enum class NoteImageDownloadResult {
@@ -45,11 +51,19 @@ object NoteImageCache {
         val dir = cacheDir(context)
         val base = safeFileId(fileId)
         val exact = File(dir, base)
-        if (exact.isFile && exact.length() > 0L) return exact
+        if (isUsableCacheFile(exact) && exact.name == base) return exact
         return dir.listFiles()?.firstOrNull { file ->
-            file.isFile && file.length() > 0L &&
+            isUsableCacheFile(file) &&
                 (file.name == base || file.name.startsWith("$base."))
         }
+    }
+
+    /** 排除导入临时文件，避免 `{id}.import.tmp` 被当成有效缓存。 */
+    private fun isUsableCacheFile(file: File): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        val name = file.name
+        return !name.endsWith(".tmp", ignoreCase = true) &&
+            !name.endsWith(".import.tmp", ignoreCase = true)
     }
 
     fun isCached(context: Context, fileId: String): Boolean {
@@ -146,12 +160,169 @@ object NoteImageCache {
         }
     }
 
+    /**
+     * 从 JSON 字符串内容流式解码 Base64 并落盘。
+     * 调用时 Reader 应已越过开头引号，本方法读到结束引号为止（含消费结束引号）。
+     */
+    fun saveBase64FromReader(
+        context: Context,
+        fileId: String,
+        fileNameHint: String?,
+        reader: Reader
+    ): File? {
+        if (fileId.isBlank()) {
+            skipJsonStringContent(reader)
+            return null
+        }
+        // 清掉上次中断留下的临时文件，避免干扰
+        val tmp = File(cacheDir(context), safeFileId(fileId) + ".import.tmp")
+        if (tmp.exists()) tmp.delete()
+
+        if (findCachedFile(context, fileId) != null) {
+            skipJsonStringContent(reader)
+            return findCachedFile(context, fileId)
+        }
+
+        var quoteClosed = false
+        return try {
+            FileOutputStream(tmp).use { fos ->
+                BufferedOutputStream(fos, 64 * 1024).use { bos ->
+                    val asciiIn = object : InputStream() {
+                        private var ended = false
+                        override fun read(): Int {
+                            if (ended) return -1
+                            while (true) {
+                                val c = reader.read()
+                                if (c < 0) {
+                                    ended = true
+                                    return -1
+                                }
+                                if (c == '"'.code) {
+                                    quoteClosed = true
+                                    ended = true
+                                    return -1
+                                }
+                                if (c == '\n'.code || c == '\r'.code ||
+                                    c == ' '.code || c == '\t'.code
+                                ) {
+                                    continue
+                                }
+                                return c
+                            }
+                        }
+
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (len <= 0) return 0
+                            val first = read()
+                            if (first < 0) return -1
+                            b[off] = first.toByte()
+                            var i = 1
+                            while (i < len) {
+                                val ch = read()
+                                if (ch < 0) break
+                                b[off + i] = ch.toByte()
+                                i++
+                            }
+                            return i
+                        }
+                    }
+                    Base64InputStream(asciiIn, Base64.DEFAULT).use { b64 ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = b64.read(buf)
+                            if (n <= 0) break
+                            bos.write(buf, 0, n)
+                        }
+                    }
+                    bos.flush()
+                }
+            }
+            if (!quoteClosed) {
+                // 解码提前结束但未碰到结束引号：吞掉剩余，保持解析器同步
+                skipJsonStringContent(reader)
+                quoteClosed = true
+            }
+            if (!tmp.isFile || tmp.length() <= 0L) {
+                tmp.delete()
+                return null
+            }
+            val ext = detectExtFromFile(tmp, fileNameHint)
+            val outFile = File(cacheDir(context), safeFileId(fileId) + ext)
+            if (!tmp.renameTo(outFile)) {
+                tmp.copyTo(outFile, overwrite = true)
+                tmp.delete()
+            }
+            outFile.takeIf { it.isFile && it.length() > 0L }
+        } catch (_: Exception) {
+            tmp.delete()
+            if (!quoteClosed) skipJsonStringContent(reader)
+            null
+        }
+    }
+
+    private fun skipJsonStringContent(reader: Reader) {
+        while (true) {
+            val c = reader.read()
+            if (c < 0) return
+            when (c) {
+                '"'.code -> return
+                '\\'.code -> reader.read()
+            }
+        }
+    }
+
+    private fun detectExtFromFile(file: File, fileNameHint: String?): String {
+        if (!fileNameHint.isNullOrBlank() && fileNameHint.contains('.')) {
+            return "." + fileNameHint.substringAfterLast('.').lowercase().take(8)
+        }
+        val header = ByteArray(16)
+        val n = FileInputStream(file).use { it.read(header) }
+        if (n >= 8 && header[0] == 0x89.toByte() && header[1] == 0x50.toByte()) return ".png"
+        if (n >= 3 && header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte()) return ".jpg"
+        if (n >= 12 &&
+            header[0] == 'R'.code.toByte() &&
+            header[1] == 'I'.code.toByte() &&
+            header[2] == 'F'.code.toByte() &&
+            header[3] == 'F'.code.toByte()
+        ) {
+            return ".webp"
+        }
+        return ".img"
+    }
+
     fun readBase64(context: Context, fileId: String): String? {
         val file = findCachedFile(context, fileId) ?: return null
         return try {
             Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
         } catch (_: Exception) {
             null
+        }
+    }
+
+    /**
+     * 将图片按块读入并 Base64 写入 [out]，不关闭 [out]。
+     * 避免整图 ByteArray + 整段 Base64 字符串同时进堆。
+     */
+    fun writeBase64To(context: Context, fileId: String, out: java.io.OutputStream): Boolean {
+        val file = findCachedFile(context, fileId) ?: return false
+        return try {
+            java.io.FileInputStream(file).use { input ->
+                android.util.Base64OutputStream(
+                    out,
+                    Base64.NO_WRAP or Base64.NO_CLOSE
+                ).use { b64 ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        b64.write(buf, 0, n)
+                    }
+                    b64.flush()
+                }
+            }
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

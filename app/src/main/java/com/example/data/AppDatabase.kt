@@ -46,7 +46,7 @@ abstract class AppDatabase : RoomDatabase() {
             val factory = SupportFactory(passphrase)
             val db = Room.databaseBuilder(context, AppDatabase::class.java, ENCRYPTED_DB_NAME)
                 .openHelperFactory(factory)
-                .fallbackToDestructiveMigration()
+                .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
             if (legacyNotes.isNotEmpty()) {
                 runBlocking {

@@ -43,6 +43,8 @@ import com.google.android.material.appbar.AppBarLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
 import kotlin.math.abs
 
 /**
@@ -71,7 +73,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fabAdd: ImageButton
 
     private var backupPassword: String = ""
-    private var pendingExportPassword: String? = null
+    /** 导出前已写好的临时备份文件 */
+    private var pendingExportFile: File? = null
     private var pendingImportPassword: String? = null
     private var showSyncDialog: Boolean = false
     private var gridMode: Boolean = true // onCreate 里会按 ViewModel 已持久化的值覆盖
@@ -93,29 +96,42 @@ class MainActivity : AppCompatActivity() {
     private val createJsonLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        uri ?: return@registerForActivityResult
-        val password = pendingExportPassword ?: return@registerForActivityResult
+        val temp = pendingExportFile
+        pendingExportFile = null
+        if (uri == null) {
+            temp?.delete()
+            return@registerForActivityResult
+        }
+        if (temp == null || !temp.exists() || temp.length() <= 0L) {
+            temp?.delete()
+            Toast.makeText(this, "备份尚未准备好，请重试", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
         lifecycleScope.launch {
             try {
-                val exportResult = viewModel.exportEncryptedBackup(password)
-                if (exportResult.isFailure) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "导出失败：${exportResult.exceptionOrNull()?.localizedMessage}",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@launch
-                }
-                val bytes = exportResult.getOrThrow()
+                val expected = temp.length()
                 withContext(Dispatchers.IO) {
-                    contentResolver.openOutputStream(uri)?.use { out -> out.write(bytes) }
-                        ?: throw IllegalStateException("无法写入文件")
+                    contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        FileInputStream(temp).use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                        out.flush()
+                    } ?: throw IllegalStateException("无法写入文件")
                 }
-                Toast.makeText(this@MainActivity, "加密备份导出成功！", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this@MainActivity,
+                    "加密备份导出成功（${expected / 1024} KB）",
+                    Toast.LENGTH_SHORT
+                ).show()
             } catch (e: Exception) {
                 Toast.makeText(this@MainActivity, "导出失败: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
             } finally {
-                pendingExportPassword = null
+                temp.delete()
             }
         }
     }
@@ -125,13 +141,27 @@ class MainActivity : AppCompatActivity() {
     ) { uri ->
         uri ?: return@registerForActivityResult
         val password = pendingImportPassword ?: backupPassword
+        Toast.makeText(this, "正在导入备份…", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
+            val temp = File(cacheDir, "mi_notes_import_${System.currentTimeMillis()}.bin")
             try {
-                val fileBytes = withContext(Dispatchers.IO) {
-                    contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw IllegalStateException("无法读取文件")
+                val result = withContext(Dispatchers.IO) {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        temp.outputStream().buffered(64 * 1024).use { output ->
+                            input.copyTo(output, 64 * 1024)
+                        }
+                    } ?: throw IllegalStateException("无法读取文件")
+                    if (!temp.isFile || temp.length() <= 0L) {
+                        throw IllegalStateException("备份文件为空")
+                    }
+                    try {
+                        viewModel.importBackupFromFile(temp, password)
+                    } catch (oom: OutOfMemoryError) {
+                        Result.failure(
+                            IllegalStateException("备份过大，内存不足，请关闭其他应用后重试", oom)
+                        )
+                    }
                 }
-                val result = viewModel.importBackupFile(fileBytes, password)
                 if (result.isSuccess) {
                     Toast.makeText(
                         this@MainActivity,
@@ -149,6 +179,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 Toast.makeText(this@MainActivity, "导入失败: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
             } finally {
+                temp.delete()
                 pendingImportPassword = null
             }
         }
@@ -482,9 +513,9 @@ class MainActivity : AppCompatActivity() {
                             Toast.makeText(this, "备份密码至少 6 位", Toast.LENGTH_SHORT).show()
                             return@CloudSyncDialog
                         }
-                        pendingExportPassword = pwd
+                        val password = pwd
                         hideSyncDialog()
-                        createJsonLauncher.launch("mi_notes_backup_${System.currentTimeMillis() / 1000}.bin")
+                        prepareAndLaunchExport(password)
                     },
                     onSelectFileImport = {
                         if (pwd.length < 6) {
@@ -505,5 +536,30 @@ class MainActivity : AppCompatActivity() {
         showSyncDialog = false
         composeOverlay.setContent { }
         composeOverlay.visibility = View.GONE
+    }
+
+    /** 先写好临时备份，再打开系统保存框 */
+    private fun prepareAndLaunchExport(password: String) {
+        pendingExportFile?.delete()
+        pendingExportFile = null
+        Toast.makeText(this, "正在准备备份…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val temp = File(cacheDir, "mi_notes_export_${System.currentTimeMillis()}.bin")
+            val result = try {
+                viewModel.exportEncryptedBackupToFile(password, temp)
+            } catch (oom: OutOfMemoryError) {
+                Result.failure(IllegalStateException("备份过大，内存不足，请关闭其他应用后重试", oom))
+            }
+            if (result.isFailure) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "准备失败：${result.exceptionOrNull()?.localizedMessage}",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
+            pendingExportFile = result.getOrThrow()
+            createJsonLauncher.launch("mi_notes_backup_${System.currentTimeMillis() / 1000}.bin")
+        }
     }
 }

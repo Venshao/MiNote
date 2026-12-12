@@ -9,6 +9,14 @@ class NoteRepository(private val noteDao: NoteDao) {
         return noteDao.getNoteById(id)
     }
 
+    suspend fun getNotesPage(limit: Int, offset: Int): List<NoteEntity> {
+        return noteDao.getNotesPage(limit, offset)
+    }
+
+    suspend fun getNormalNoteIds(): List<String> {
+        return noteDao.getNormalNoteIds()
+    }
+
     suspend fun insert(note: NoteEntity) {
         noteDao.insertNote(note)
     }
